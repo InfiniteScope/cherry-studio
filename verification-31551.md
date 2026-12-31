@@ -5,8 +5,8 @@
 | Input | Revision |
 | --- | --- |
 | Baseline | `28beaae2fd0fd45f0561f51ca9c21bb065e712c3` |
-| Tested head | `466bcfc8d8d0d03be817766a68ffdc379c5dc498` |
-| Tested tree | `bf48861eb30f4d654f2743fc50e5e45e13ea5d5e` |
+| Tested head | `aec269103210a6b1bd539d5fce306d33133b25e1` |
+| Tested tree | `a498cfec5d44f906ad5d840d3eeaa905a070a94b` |
 
 Windows 11 x64 build 26100, Node 26.15.1, pnpm 12.6.0, Vitest 5.1.2. I reused locally cached package versions and built runtime packages locally. The dependency cache was incomplete. The tests below ran headlessly using synthetic provider errors, the production error class, the existing service and logger fixtures, and real stream processing. No external provider, telemetry endpoint or Electron UI was used.
 
@@ -29,7 +29,7 @@ pnpm exec vitest run --project main src/main/ai/streamManager/__tests__/AiStream
 
 ## Additional local replay
 
-I recreated the boundary described in the issue from its published examples. The original external repro script was unavailable. The extra cases below call the runtime logging helper, then submit **the same error instance** as a message stream event. This checks the existing reporting marker and avoids treating the two log operations as independent errors.
+I used the first patch, `466bcfc8`, for this supplementary check. I recreated the boundary described in the issue from its published examples. The original external repro script was unavailable. The extra cases below call the runtime logging helper, then submit **the same error instance** as a message stream event. This checks the existing reporting marker and avoids treating the two log operations as independent errors.
 
 | Synthetic input | Stream failure before | Stream failure after, matching runtime | Listener on both revisions |
 | --- | --- | --- | --- |
@@ -86,9 +86,23 @@ pnpm exec vitest run --project main src/main/ai/streamManager/__tests__/AiStream
 ```
 </details>
 
+## Delivery suite regression found in CI
+
+The [first affected-test run](https://github.com/CherryHQ/cherry-studio/actions/runs/53020846494/job/164173656154) failed to collect `AgentSessionDeliveryService.test.ts`. The dispatcher imports the Claude Code entry point. Its settings builder reads `prepareAgentSessionWorkspaceDirectory`, which the test's whole-module mock hid.
+
+I ran `pnpm exec vitest run --project main src/main/ai/agentSession/__tests__/AgentSessionDeliveryService.test.ts` locally with these results.
+
+| Revision | Observed result |
+| --- | --- |
+| Base `28beaae2` | 47 passed |
+| First patch `466bcfc8` | No tests collected, same missing export as CI |
+| Final tree | 47 passed. The existing retry case uses a real retryable `AgentSessionWorkspaceError`. |
+
+Removing that mock also lets the test use the real error predicate. The second commit changes just the delivery test. The stream implementation and new regression tests are byte-identical to the first patch.
+
 ## Checks on the final tree
 
-Ten files, 475 tests passed. I repeated this run on the signed head. Coverage includes cancellation and debug logging, ordinary AI SDK errors, provider errors, runtime dispatcher fallback, stream delivery, Sentry filters and diagnostic rule fixtures. The following commands use pnpm for convenience. I ran the local Vitest, Oxlint and Oxfmt entry points directly with Node.
+Twelve files, 531 tests passed. I repeated this run on the signed head. Coverage includes cancellation and debug logging, ordinary AI SDK errors, provider errors, runtime dispatcher fallback, stream delivery, Sentry filters and diagnostic rule fixtures. The following commands use pnpm for convenience. I ran the local Vitest, Oxlint and Oxfmt entry points directly with Node.
 
 ```sh
 pnpm exec vitest run --project main --maxWorkers=3 \
@@ -101,19 +115,21 @@ pnpm exec vitest run --project main --maxWorkers=3 \
   src/main/ai/runtime/aiSdk/__tests__/failureFacts.test.ts \
   src/main/services/errorReporting/__tests__/sentryLog.test.ts \
   src/main/services/diagnostics/scan/__tests__/rules.fixtures.test.ts \
-  src/main/services/errorReporting/__tests__/sentry.test.ts
-pnpm exec oxlint --deny-warnings src/main/ai/streamManager/AiStreamManager.ts src/main/ai/streamManager/__tests__/AiStreamManager.test.ts
-pnpm exec oxfmt --check src/main/ai/streamManager/AiStreamManager.ts src/main/ai/streamManager/__tests__/AiStreamManager.test.ts
+  src/main/services/errorReporting/__tests__/sentry.test.ts \
+  src/main/ai/agentSession/__tests__/AgentSessionDeliveryService.test.ts \
+  src/main/ai/streamManager/context/__tests__/dispatch.test.ts
+pnpm exec oxlint --deny-warnings src/main/ai/streamManager/AiStreamManager.ts src/main/ai/streamManager/__tests__/AiStreamManager.test.ts src/main/ai/agentSession/__tests__/AgentSessionDeliveryService.test.ts
+pnpm exec oxfmt --check src/main/ai/streamManager/AiStreamManager.ts src/main/ai/streamManager/__tests__/AiStreamManager.test.ts src/main/ai/agentSession/__tests__/AgentSessionDeliveryService.test.ts
 git diff --check 28beaae2fd0fd45f0561f51ca9c21bb065e712c3...HEAD
 pnpm change:scope --base origin/main
 pnpm docs:affected --base origin/main
 pnpm check --plan --base origin/main
 ```
 
-Scoped lint, formatting and diff checks passed. Scope showed one production file and one test file. I found no changes to documented stream behavior. The plan command only enumerates the wider validation tasks.
+Scoped lint, formatting and diff checks passed. Scope showed one production file and two test files. I found no changes to documented stream behavior. The plan command only enumerates the wider validation tasks.
 
 ## Type-check limits
 
-- I ran `tsrs --noEmit --fast -p tsconfig.node.json --composite false` with tsrs 7.1.0. The first attempt exhausted memory. With `RAYON_NUM_THREADS=2` and `TSRS_THREADS=2`, both revisions returned 97 diagnostics each. Sorted output was identical (125 lines on each side), with no matches for either changed file. This local checkout relied on a partial package cache, including missing `onnxruntime-node`, `dingtalk-stream`, `tla` and `@microsoft/mxc-sdk`. I did not attribute all errors to a specific cause.
-- I also used the TypeScript 5.9.3 compiler API with `tsconfig.node.json` and compared syntactic and semantic diagnostics for just these two files. For the baseline I substituted both original source files from Git. Both versions had zero manager diagnostics and the same two TS2322 errors on existing `persistAssistant` test callbacks (base lines 4611 and 4835, candidate 4612 and 4836). The patch leaves those tests alone.
+- I ran `tsrs --noEmit --fast -p tsconfig.node.json --composite false` with tsrs 7.1.0. The first attempt exhausted memory. With `RAYON_NUM_THREADS=2` and `TSRS_THREADS=2`, both revisions returned 97 diagnostics each. Sorted output was identical (125 lines on each side), with no matches for any of the three files affected by this PR. This local checkout relied on a partial package cache, including missing `onnxruntime-node`, `dingtalk-stream`, `tla` and `@microsoft/mxc-sdk`. I did not attribute all errors to a specific cause.
+- I also used the TypeScript 5.9.3 compiler API with `tsconfig.node.json` and compared syntactic and semantic diagnostics for the two stream manager files (unchanged since the first patch). For the baseline I substituted both original source files from Git. Both versions had zero manager diagnostics and the same two TS2322 errors on existing `persistAssistant` test callbacks (base lines 4611 and 4835, candidate 4612 and 4836). The patch leaves those tests alone.
 - No full application build, full repository suite or live provider calls. The tests verify diagnostic classification and terminal delivery, without measuring production incidence.
